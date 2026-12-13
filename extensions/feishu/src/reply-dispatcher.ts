@@ -298,6 +298,11 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
   let modelWaitLine = "";
   let snapshotBaseText = "";
   const snapshotPrefixLengths = new Map<number, number>();
+  // Narration boundary captured at the last final delivery (patch 0012): a
+  // silent continuation re-opens a snapshot whose frozen base can run past
+  // the answer, so the close path strips against the index-scoped boundary
+  // from the final delivery instead of the live snapshotBaseText.
+  let finalNarrationBaseForClose = "";
   // Full process log for the panel element (patch 0006 v2): append-only
   // builder fed from the compositor's rolling window; the rendered text only
   // ever grows, so CardKit types just the new rows.
@@ -559,7 +564,10 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
     // Frozen narration prefix: the snapshot base from the answer message's
     // start boundary. Every close-time streamText form (partial snapshot,
     // final merge, error append) keeps it as a prefix invariant.
-    const finalizedNarrationBase = snapshotBaseText;
+    // Patch 0012: prefer the boundary captured at the last final delivery —
+    // the live snapshotBaseText can carry a frozen base that a silent
+    // continuation extended past the answer.
+    const finalizedNarrationBase = finalNarrationBaseForClose || snapshotBaseText;
     // Patch 0006 v3: the finalized card body carries only the committed
     // answer — narration prose lives on in the process-log panel. Computed
     // before the reset and carried on the outcome so the rejected-final
@@ -1313,7 +1321,20 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
       // Frozen before any discard path: performStreamingClose resets
       // snapshotBaseText, and the standalone fallback delivery below runs
       // after that reset but still needs the narration boundary.
-      const finalNarrationBase = info?.kind === "final" ? snapshotBaseText : "";
+      // Patch 0012: a silent continuation (message start with no visible
+      // partial) can freeze a snapshot base that runs past the answer; the
+      // index-scoped prefix length is the clean narration boundary for this
+      // final. Slice against it and carry it to the close path, whose own
+      // snapshotBaseText read would otherwise see the polluted boundary.
+      const finalNarrationBase =
+        info?.kind === "final"
+          ? prefixLength === undefined
+            ? snapshotBaseText
+            : snapshotBaseText.slice(0, prefixLength)
+          : "";
+      if (info?.kind === "final") {
+        finalNarrationBaseForClose = finalNarrationBase;
+      }
       const hasText = reply.hasText;
       const hasMedia = reply.hasMedia;
       const ttsSupplement = getReplyPayloadTtsSupplement(payload);
