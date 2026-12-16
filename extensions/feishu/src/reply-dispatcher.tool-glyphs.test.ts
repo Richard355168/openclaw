@@ -29,7 +29,7 @@ it.each([
   { name: "exec", toolCallId: "exec-1", expected: "🛠️ Exec" },
   { name: "web_search", toolCallId: "search-1", expected: "🔎 Web Search" },
 ] as const)(
-  "puts $expected on the streaming card status line",
+  "puts $expected on the streaming card process panel",
   async ({ name, toolCallId, expected }) => {
     const publishedTexts: unknown[] = [];
     vi.spyOn(ssrfRuntime, "fetchWithSsrFGuard").mockImplementation(async ({ url, init }) => {
@@ -38,7 +38,12 @@ it.each([
         throw new Error("Expected a serialized Feishu request body");
       }
       const body: Record<string, unknown> = JSON.parse(init.body);
-      if (path.endsWith("/elements/content/content")) {
+      // Upstream 2026.12.13 puts tool glyphs on the card status line (stock's
+      // only progress surface). This series retires the status line for tool
+      // activity — glyph lines ride the append-only process-log panel element
+      // (patch 0006 v2) — so capture the answer element and the process-log
+      // panel element content writes.
+      if (/\/elements\/(content|process_log_content)\/content$/.test(path)) {
         publishedTexts.push(body.content);
       }
       const data = path.includes("/auth/")
