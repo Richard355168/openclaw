@@ -583,7 +583,6 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
         // inline retention above the answer is retired outright.
         statusLine = "";
         const text = finalizedCloseText;
-        let closed;
         try {
           if (disposition === "discarded") {
             result = await streamingToClose.discard();
@@ -598,7 +597,6 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
           result = error.deliveryResult;
           finalizationError = error;
         }
-        result = closed;
         if (result.visibleReplySent) {
           visibleReplySent = true;
         }
@@ -729,7 +727,7 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
       return false;
     }
     startStreaming();
-    flushStreamingCardUpdate();
+    flushStreamingCardUpdate(buildCombinedStreamText(reasoningText, streamText));
     return false;
   };
 
@@ -844,11 +842,12 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
             ...replyTarget,
             mediaUrl,
             mediaAccess: resolveOutboundMediaAccessForConfig(cfg),
+            // Reply metadata rides on media deliveries too (patch 0002).
             replyToMessageId: sendReplyToMessageId,
             replyInThread: effectiveReplyInThread,
             allowTopLevelReplyFallback,
             accountId,
-            ...(payload.audioAsVoice === true ? { audioAsVoice: true } : {}),
+            ...(audioAsVoice === true ? { audioAsVoice } : {}),
           });
           results.push(
             createFeishuReplyDeliveryResult({
@@ -858,35 +857,30 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
             }),
           );
           visibleReplySent = true;
-          if (result?.voiceIntentDegradedToFile && options?.fallbackText && !sentFallbackText) {
-            degradedVoiceFallbackText = options.fallbackText;
+          degradedVoice ||= result?.voiceIntentDegradedToFile === true;
+        } catch (error: unknown) {
+          if (fallbackText === undefined) {
+            throw error;
           }
-        },
-        onError:
-          options?.fallbackText === undefined
-            ? undefined
-            : async ({ error, mediaUrl }) => {
-                if (isChannelPartialDeliveryError(error)) {
-                  // The attachment is already visible; text recovery would duplicate delivery.
-                  visibleReplySent = true;
-                  throw toFeishuError(error);
-                }
-                const fallbackText = await buildFeishuMediaFallbackText({
-                  text: sentFallbackText ? undefined : options.fallbackText,
-                  mediaUrl,
-                });
-                sentFallbackText = true;
-                results.push(await sendTextReply(fallbackText, "final"));
-              },
-      });
-      if (degradedVoiceFallbackText && !sentFallbackText) {
-        sentFallbackText = true;
-        results.push(await sendTextReply(degradedVoiceFallbackText, "final"));
+          if (isChannelPartialDeliveryError(error)) {
+            visibleReplySent = true;
+            throw toFeishuError(error);
+          }
+          const notice = await buildFeishuMediaFallbackText({
+            text: sentFallbackText ? undefined : fallbackText,
+            mediaUrl,
+          });
+          sentFallbackText = true;
+          results.push(await sendTextReply(notice, "final"));
+        }
+      }
+      if (degradedVoice && fallbackText && !sentFallbackText) {
+        results.push(await sendTextReply(fallbackText, "final"));
       }
     } catch (error: unknown) {
-      const partial = isChannelPartialDeliveryError(error) ? error.deliveryResult : undefined;
-      if (partial) {
+      if (isChannelPartialDeliveryError(error)) {
         visibleReplySent = true;
+        results.push(error.deliveryResult);
       }
       throw createFeishuPartialReplyDeliveryError(error, mergeFeishuReplyDeliveryResults(results));
     }
@@ -991,77 +985,31 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
                 ? lastStreamingSettlement
                 : { disposition: "closed", result: noVisibleFeishuReplyDelivery };
           for (const completion of completions) {
-            const deliveryError = closeOutcome.error;
-            if (closeOutcome.disposition === "discarded") {
-              const retained = mergeFeishuReplyDeliveryResults(
-                [closeOutcome.result, completion.result],
-                closeOutcome.result.content ?? "",
-              );
-              if (deliveryError !== undefined) {
-                completion.reject(createFeishuPartialReplyDeliveryError(deliveryError, retained));
-              } else {
-                completion.resolve(retained);
-              }
-              continue;
-            }
-            let providerFinalized: FeishuReplyDeliveryResult | undefined = closeOutcome.result;
-            try {
-              providerFinalized = await ensureVisibleStreamingDelivery(
-                providerFinalized,
-                // Recovery re-delivers what the card was supposed to commit:
-                // the close text (answer only). completion content still
-                // carries the narration prefix and stays the dedupe key.
-                closeOutcome.finalText ?? completion.result.content,
-                completion.infoKind,
-              );
-            } catch (fallbackError: unknown) {
-              const fallbackPartial = isChannelPartialDeliveryError(fallbackError)
-                ? fallbackError.deliveryResult
-                : undefined;
-              const fallbackCause =
-                fallbackPartial && fallbackError instanceof Error
-                  ? (fallbackError.cause ?? fallbackError)
-                  : fallbackError;
-              completion.reject(
-                createFeishuPartialReplyDeliveryError(
-                  deliveryError === undefined
-                    ? fallbackCause
-                    : new AggregateError(
-                        [deliveryError, fallbackCause],
-                        "Feishu streaming finalization and static fallback failed",
-                      ),
-                  mergeFeishuReplyDeliveryResults(
-                    [
-                      ...(providerFinalized ? [providerFinalized] : []),
-                      ...(fallbackPartial ? [fallbackPartial] : []),
-                      completion.result,
-                    ],
-                    fallbackPartial?.content ??
-                      providerFinalized?.content ??
-                      completion.result.content,
-                  ),
-                ),
-              );
-              continue;
-            }
-            // The finalized card is the public identity; each logical payload retains its own text.
-            const settledResult = mergeFeishuReplyDeliveryResults(
-              [...(providerFinalized ? [providerFinalized] : []), completion.result],
-              deliveryError === undefined
-                ? (completion.result.content ?? providerFinalized?.content)
-                : (providerFinalized?.content ?? completion.result.content),
+            const { result, fallbackFailure } = await finalizeStreamingDelivery(
+              closeOutcome,
+              // Recovery re-delivers what the card was supposed to commit:
+              // the close text (answer only). completion content still
+              // carries the narration prefix and stays the dedupe key.
+              closeOutcome.finalText ?? completion.result.content,
+              completion.infoKind,
             );
-            if (deliveryError !== undefined) {
-              completion.reject(
-                createFeishuPartialReplyDeliveryError(
-                  isChannelPartialDeliveryError(deliveryError) && deliveryError instanceof Error
-                    ? (deliveryError.cause ?? deliveryError)
-                    : deliveryError instanceof FeishuStreamingFinalizationError
-                      ? (deliveryError.cause ?? deliveryError)
-                      : deliveryError,
-                  settledResult,
-                ),
-              );
+            const discarded = closeOutcome.disposition === "discarded";
+            const partial = fallbackFailure?.partial;
+            const retained = mergeFeishuReplyDeliveryResults(
+              [result, ...(partial ? [partial] : []), completion.result],
+              discarded
+                ? (result.content ?? "")
+                : fallbackFailure || closeOutcome.error !== undefined
+                  ? (partial?.content ?? result.content ?? completion.result.content)
+                  : (completion.result.content ?? result.content),
+            );
+            if (fallbackFailure || closeOutcome.error !== undefined) {
+              const cause = fallbackFailure
+                ? fallbackFailure.cause
+                : discarded
+                  ? closeOutcome.error
+                  : unpackDeliveryError(closeOutcome.error).cause;
+              completion.reject(createFeishuPartialReplyDeliveryError(cause, retained));
             } else {
               completion.resolve(retained);
             }
@@ -1264,7 +1212,7 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
                 : `${snapshotBaseText.slice(0, prefixLength)}${replyText}`,
               payload.isError === true && hasStreamingFinalText,
             )
-          : reply.text;
+          : replyText;
       // Frozen before any discard path: performStreamingClose resets
       // snapshotBaseText, and the standalone fallback delivery below runs
       // after that reset but still needs the narration boundary.
@@ -1282,8 +1230,6 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
       if (info?.kind === "final") {
         finalNarrationBaseForClose = finalNarrationBase;
       }
-      const hasText = reply.hasText;
-      const hasMedia = reply.hasMedia;
       const ttsSupplement = getReplyPayloadTtsSupplement(payload);
       const ttsTextAlreadyVisible = ttsSupplement?.visibleTextAlreadyDelivered === true;
       const hasVoiceMedia = mediaUrls.some((mediaUrl) =>
@@ -1400,7 +1346,7 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
             } else {
               streamText = text;
               hasStreamingFinalText = true;
-              flushStreamingCardUpdate();
+              flushStreamingCardUpdate(buildCombinedStreamText(reasoningText, streamText));
             }
           }
           if (hasMedia) {
@@ -1423,32 +1369,19 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
           );
         }
 
-        // Streaming eligibility can still fall back to a static card, so the provider ceiling
-        // also applies when startup is unavailable or another generation is closing.
-        const useFallbackCard =
-          useStaticCard ||
-          (useStreamingCard &&
-            !isStreamingStartBackedOff(account.accountId) &&
-            withinCardTableLimit(text));
         // The preview was discarded (over-limit final, presentation fallback,
         // media takeover): the standalone delivery answers only, matching the
         // close path — the narration prefix stays owned by the process panel.
         const standaloneText = stripNarrationPrefix(text, finalNarrationBase);
-        if (useFallbackCard) {
-          deliveredResults.push(
-            await sendChunkedTextReply({
-              text: standaloneText,
-              useCard: true,
-              infoKind: info?.kind,
-            }),
-          );
-        } else {
-          const firstChunkMentions =
-            info?.kind === "final" && mentionTargets?.length ? mentionTargets : undefined;
-          deliveredResults.push(
-            await sendTextReply(standaloneText, info?.kind, firstChunkMentions),
-          );
-        }
+        const useCard =
+          (cardRequested || (useStreamingCard && !isStreamingStartBackedOff(account.accountId))) &&
+          withinCardTableLimit(standaloneText);
+        deliveredResults.push(
+          await sendTextReply(standaloneText, kind, {
+            useCard,
+            firstChunkMentions: !useCard && isFinal ? mentionTargets : undefined,
+          }),
+        );
       }
 
       if (hasMedia) {
@@ -1456,13 +1389,11 @@ export function createFeishuReplyDispatcher(params: CreateFeishuReplyDispatcherP
           sendMediaReplies(
             mediaUrls,
             audioAsVoice,
+            // Voice fallback delivers the answer only (patch 0006 v3):
+            // the narration prefix stays owned by the process panel,
+            // matching the close and standalone-fallback paths.
             !shouldDeliverText && !ttsTextAlreadyVisible && hasVoiceMedia && hasText
-              ? {
-                  // Voice fallback delivers the answer only (patch 0006 v3):
-                  // the narration prefix stays owned by the process panel,
-                  // matching the close and standalone-fallback paths.
-                  fallbackText: stripNarrationPrefix(text, finalNarrationBase),
-                }
+              ? stripNarrationPrefix(text, finalNarrationBase)
               : undefined,
           ),
         );
