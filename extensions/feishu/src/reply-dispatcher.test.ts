@@ -113,7 +113,7 @@ import {
 import { streamingStartBackoffUntilByAccount } from "./reply-dispatcher-state.js";
 import { createFeishuReplyDispatcher } from "./reply-dispatcher.js";
 import { createReplyAccount } from "./reply-dispatcher.test-support.js";
-import { FeishuStreamingFinalizationError, type FeishuStreamingSession } from "./streaming-card.js";
+import { type FeishuStreamingSession } from "./streaming-card.js";
 type StreamingCloseResult = Awaited<ReturnType<FeishuStreamingSession["closeWithResult"]>>;
 const imageUrl = "https://example.com/image.png";
 
@@ -1712,12 +1712,9 @@ describe("createFeishuReplyDispatcher streaming behavior", () => {
       result.replyOptions.onAssistantMessageStart?.();
       result.replyOptions.onPartialReply?.({ text: answer });
       const delivery = await options.deliver({ text: answer }, { kind: "final" });
-      stream(0).closeWithResult.mockRejectedValueOnce(
-        new FeishuStreamingFinalizationError(new Error("final update failed"), {
-          visibleReplySent: false,
-          messageId: "om-empty-stream",
-        }),
-      );
+      // Invisible-reply close failures surface as the bare cause under the
+      // channel partial delivery contract (stock semantics).
+      stream(0).closeWithResult.mockRejectedValueOnce(new Error("final update failed"));
       await expect(options.onIdle?.()).rejects.toThrow("final update failed");
       await expect(delivery?.finalization).rejects.toMatchObject(
         partialDelivery(answer, [messageId]),
