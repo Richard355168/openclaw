@@ -64,7 +64,7 @@ import {
   sendMessageFeishu,
   sendStructuredCardFeishu,
 } from "./send.js";
-import { FeishuStreamingFinalizationError, FeishuStreamingSession } from "./streaming-card.js";
+import { FeishuStreamingSession } from "./streaming-card.js";
 import { normalizeFeishuTarget, resolveReceiveIdType } from "./targets.js";
 import { addTypingIndicator, removeTypingIndicator, type TypingIndicatorState } from "./typing.js";
 

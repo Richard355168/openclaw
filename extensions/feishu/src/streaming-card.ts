@@ -50,29 +50,6 @@ type CardState = {
   processLogHasFailure: boolean;
 };
 
-type FeishuStreamingCloseResult = {
-  visibleReplySent: boolean;
-  content?: string;
-  messageId?: string;
-  /**
-   * False when the card rejected the final text (for example after CardKit closed
-   * streaming mode). Earlier accepted preview text may still be visible, but it is
-   * not the completed answer, so the dispatcher must deliver that answer another way.
-   */
-  finalTextAccepted?: boolean;
-};
-
-/** Provider finalization failed after a streaming card may already be visible. */
-export class FeishuStreamingFinalizationError extends Error {
-  readonly result: FeishuStreamingCloseResult;
-
-  constructor(cause: unknown, result: FeishuStreamingCloseResult) {
-    super(cause instanceof Error ? cause.message : String(cause), { cause });
-    this.name = "FeishuStreamingFinalizationError";
-    this.result = result;
-  }
-}
-
 /** Options for customising the initial streaming card appearance. */
 type StreamingStartOptions = {
   replyToMessageId?: string;
@@ -121,6 +98,8 @@ export class FeishuStreamingSession {
     this.creds = creds;
     this.getToken = getCardTokens(client, creds, deps).bind(null, creds);
     this.log = log;
+    this.fetchImpl = deps?.fetchImpl;
+    this.lookupFn = deps?.lookupFn;
   }
 
   private async requestCardKit(
@@ -146,9 +125,9 @@ export class FeishuStreamingSession {
             "User-Agent": getFeishuUserAgent(),
           },
           body,
-          fetchImpl: this.fetchImpl,
-          lookupFn: this.lookupFn,
         },
+        fetchImpl: this.fetchImpl,
+        lookupFn: this.lookupFn,
         policy: { allowedHostnames: resolveAllowedHostnames(this.creds.domain) },
         auditContext,
         timeoutMs: this.creds.httpTimeoutMs ?? FEISHU_HTTP_TIMEOUT_MS,
@@ -575,7 +554,7 @@ export class FeishuStreamingSession {
               "Feishu streaming card finalization failed",
             )
           : (finalWriteError ?? closeError);
-      throw new FeishuStreamingFinalizationError(cause, result);
+      throw createFeishuPartialReplyDeliveryError(cause, result);
     }
     return result;
   }
@@ -742,7 +721,7 @@ export class FeishuStreamingSession {
     this.log?.("Process panel removed on the closed card");
   }
 
-  async discard(): Promise<FeishuStreamingCloseResult> {
+  async discard(): Promise<FeishuReplyDeliveryResult> {
     if (!this.state || this.closed) {
       return { visibleReplySent: false };
     }

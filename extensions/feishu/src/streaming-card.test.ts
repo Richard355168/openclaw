@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { listenOnLoopback } from "../../test-support/hanging-loopback-server.js";
 import { readRequestBody, stripDispatcher, writeOversizedJson } from "./http.test-support.js";
 import { withFeishuSendContext } from "./send-context.js";
-import { FeishuStreamingFinalizationError, FeishuStreamingSession } from "./streaming-card.js";
+import { FeishuStreamingSession } from "./streaming-card.js";
 import {
   createStreamingSession,
   createStreamingTokenPayload,
@@ -439,8 +439,8 @@ describe("FeishuStreamingSession", () => {
       await session.update("Already visible answer");
 
       await expect(session.discard()).rejects.toMatchObject({
-        name: "FeishuStreamingFinalizationError",
-        result: {
+        code: "CHANNEL_PARTIAL_DELIVERY",
+        deliveryResult: {
           visibleReplySent: true,
           content: "Already visible answer",
           finalTextAccepted: false,
@@ -461,8 +461,8 @@ describe("FeishuStreamingSession", () => {
     await session.update("Already visible answer");
 
     await expect(session.closeWithResult("Already visible answer")).rejects.toMatchObject({
-      name: "FeishuStreamingFinalizationError",
-      result: {
+      code: "CHANNEL_PARTIAL_DELIVERY",
+      deliveryResult: {
         visibleReplySent: true,
         content: "Already visible answer",
       },
@@ -857,8 +857,8 @@ describe("FeishuStreamingSession", () => {
 
     await session.update(next);
     await expect(session.closeWithResult()).rejects.toMatchObject({
-      name: "FeishuStreamingFinalizationError",
-      result: { visibleReplySent: true, content: previous, finalTextAccepted: false },
+      code: "CHANNEL_PARTIAL_DELIVERY",
+      deliveryResult: { visibleReplySent: true, content: previous, finalTextAccepted: false },
     });
 
     expect(updateBodies).toHaveLength(1);
@@ -899,8 +899,10 @@ describe("FeishuStreamingSession", () => {
       }),
     );
     expect(writes).toEqual([
-      "/open-apis/cardkit/v1/cards/card_note_refresh/elements/content",
+      "/open-apis/cardkit/v1/cards/card_note_refresh/elements/content/content",
       "/open-apis/cardkit/v1/cards/card_note_refresh/settings",
+      "/open-apis/cardkit/v1/cards/card_note_refresh/elements/process_log",
+      "/open-apis/cardkit/v1/cards/card_note_refresh/elements/process_log",
     ]);
   });
 
@@ -925,8 +927,8 @@ describe("FeishuStreamingSession", () => {
 
     expect(error).toBeInstanceOf(Error);
     expect(error).toMatchObject({
-      name: "FeishuStreamingFinalizationError",
-      result: { visibleReplySent: true, content: "visible answer" },
+      code: "CHANNEL_PARTIAL_DELIVERY",
+      deliveryResult: { visibleReplySent: true, content: "visible answer" },
     });
 
     expect(noteBodies).toHaveLength(1);
@@ -1009,15 +1011,21 @@ describe("FeishuStreamingSession", () => {
       );
       const error = await session.closeWithResult(finalText).catch((caught: unknown) => caught);
       // All three modes flow through the content-level final write (patch 0006
-      // v6 retired the element-level replace path), so a rejected write always
-      // escalates to the FeishuStreamingFinalizationError contract.
-      expect(error).toMatchObject({
-        name: "FeishuStreamingFinalizationError",
-        result: {
-          visibleReplySent: text ? true : false,
-          finalTextAccepted: false,
-        },
-      });
+      // v6 retired the element-level replace path). A rejected write escalates
+      // to the partial delivery contract when prior content is visible, and to
+      // the bare cause when the card never showed anything.
+      if (text) {
+        expect(error).toMatchObject({
+          code: "CHANNEL_PARTIAL_DELIVERY",
+          deliveryResult: {
+            visibleReplySent: true,
+            finalTextAccepted: false,
+          },
+        });
+      } else {
+        expect(error).toBeInstanceOf(Error);
+        expect(error).toMatchObject({ message: "Update card content failed with HTTP 500" });
+      }
       expect(updateBodies).toHaveLength(1);
       expect(replaceBodies).toHaveLength(0);
       expect(log).toHaveBeenCalledWith(
@@ -1082,19 +1090,26 @@ describe("FeishuStreamingSession", () => {
     expect([...calls.keys()]).toEqual([
       "",
       "/card_fixture/elements/content/content",
-      "/card_fixture/elements/content",
       "/card_fixture/elements/note/content",
       "/card_fixture/settings",
+      "/card_fixture/elements/process_log",
+      "/card_fixture/elements/process_log_divider",
     ]);
     let index = 1;
     for (const attempts of calls.values()) {
-      expect(attempts.map(({ bearer }) => bearer)).toEqual([
-        `Bearer card-token-${index}`,
-        `Bearer card-token-${++index}`,
-      ]);
+      // Every CardKit lifecycle operation recovers exactly one rejected bearer
+      // with a byte-identical retry body. The content route then carries the
+      // close-path final write on the recovered token (finals always flow
+      // through the content-level form), and the terminal panel fold adds one
+      // recovery per cleanup route.
+      expect(attempts[0]?.bearer).toBe(`Bearer card-token-${index}`);
+      expect(attempts[1]?.bearer).toBe(`Bearer card-token-${++index}`);
       expect(attempts[1]?.body).toBe(attempts[0]?.body);
+      for (const attempt of attempts.slice(2)) {
+        expect(attempt.bearer).toBe(`Bearer card-token-${index}`);
+      }
     }
-    expect(exchanges).toBe(6);
+    expect(exchanges).toBe(7);
     expect(create).toHaveBeenCalledTimes(1);
   });
   it("shares a CardKit refresh across sessions but not accounts or late stale responses", async () => {
